@@ -1,0 +1,178 @@
+app:
+  name: "RAG Assistant Hierarchical"
+  description: "Assistant IA basé sur vos documents indexés — Hierarchical RAG"
+  version: "1.0.0"
+
+openai:
+  embedding_model: "text-embedding-3-small"
+  llm_model: "gpt-4o"
+  temperature: 0.1
+  max_tokens_response: 2500
+  max_tokens_analysis: 800
+  max_tokens_validation: 600
+  max_tokens_enrichment: 500
+  max_tokens_decomposition: 400
+
+ocr:
+  languages: "fra+eng"
+  # Chemin vers l'exécutable Tesseract — surchargeable via TESSERACT_CMD dans .env
+  tesseract_cmd: ""
+  dpi: 300
+
+# Vision — analyse des images embarquées dans les PDF via GPT-4o Vision
+# Les figures, schémas et tableaux en image sont décrits et réinjectés dans le texte
+vision:
+  enabled: true
+  min_image_width: 100       # pixels — images plus petites ignorées (icônes, logos)
+  min_image_height: 100
+  max_tokens_per_image: 800  # budget tokens par image (tableau complexe = ~600 tokens)
+  jpeg_quality: 85           # compression JPEG avant envoi à l'API (taille vs qualité)
+  skip_on_scanned_page: true # pages entièrement scannées : l'OCR suffit, vision ignorée
+
+chunking:
+  chunk_size: 800
+  chunk_overlap: 100
+  min_chunk_size: 100
+  # Tokens carried from end of previous section to start of next (inter-section overlap)
+  section_overlap_tokens: 50
+
+chromadb:
+  persist_path: "./data/chromadb"
+  collection_name: "documents"
+
+enrichment:
+  enabled: false
+  # Targeted enrichment — LLM called only when one of these conditions is met
+  min_tokens_threshold: 120    # enrich if chunk has fewer tokens than this
+  acronym_detection: true      # enrich if standalone acronym detected (2-5 uppercase letters)
+  density_threshold: 0.30      # enrich if > 30% of words start with uppercase or digit
+
+export:
+  markdown_dir: "./data/markdown"
+
+hybrid_search:
+  vector_weight: 0.6
+  bm25_weight: 0.4
+  top_k: 8
+  vector_candidates: 20
+  bm25_candidates: 20
+  # Max hybrid_score reduction applied to chunks with high OCR ratio (> 60%)
+  ocr_quality_penalty: 0.15
+
+# Dynamic top_k per question type — overrides hybrid_search.top_k
+question_type_top_k:
+  lookup: 5
+  factual: 8
+  definition: 6
+  general: 8
+  procedural: 10
+  comparative: 12
+  synthesis: 15
+  comparison_structured: 15
+  exceptions_limits: 10
+  temporal_or_versioned: 10
+
+# Question decomposition for complex multi-aspect questions
+decomposer:
+  enabled: true
+  trigger_types:
+    - "comparative"
+    - "synthesis"
+    - "comparison_structured"
+    - "temporal_or_versioned"
+  max_sub_questions: 4
+
+memory:
+  max_turns: 10
+
+# BM25 query expansion — improves lexical recall on technical/legal documents
+bm25_expansion:
+  enabled: true
+  expand_acronyms: true
+  expand_synonyms: true
+  expand_plurals: true
+
+# Catégories de documents proposées dans l'UI d'indexation
+document:
+  categories:
+    - "Général"
+    - "Technique"
+    - "Juridique"
+    - "Commercial"
+    - "RH"
+    - "Finance"
+  default_category: "Général"
+
+# Patterns de nettoyage (en plus des patterns intégrés : page X/Y, confidentiel, ©)
+cleaning:
+  footer_patterns: []
+
+pipeline:
+  temp_dir: "./data/temp"
+  log_dir: "./logs"
+  log_level: "INFO"
+  batch_size: 50
+  embedding_retries: 3
+  embedding_retry_wait: 2
+
+# Anonymisation des données personnelles (PII) avant transmission au LLM
+# Couverture : email, telephone, ssn_fr, iban, siret, ipv4, card
+pii:
+  query_anonymization:
+    enabled: true         # Anonymise les questions utilisateur avant envoi au LLM
+    # types:              # Décommenter pour restreindre les types traités
+    #   - email
+    #   - telephone
+    #   - ssn_fr
+    #   - iban
+    #   - siret
+    #   - ipv4
+    #   - card
+  document_anonymization:
+    enabled: false        # Anonymise les documents lors de l'indexation (désactivé par défaut)
+    # types:              # Décommenter pour restreindre les types traités (conseillé si activé)
+    #   - email
+    #   - telephone
+    #   - ssn_fr
+    #   - iban
+    #   - card
+
+# ── Hierarchical RAG ──────────────────────────────────────────────────────────
+# Indexation à deux niveaux : sections → chunks.
+# Si désactivé, le pipeline utilise la recherche hybride plate (vector + BM25 uniquement).
+hierarchical_retrieval:
+  enabled: true
+  # Nombre de sections candidates récupérées à l'étape 1 (recherche sections)
+  top_sections: 5
+  # Nombre minimum de sections distinctes dans les top_k chunks finaux
+  min_sections: 2
+  # Nombre minimum de sections si le document est très long (>= long_doc_chunk_threshold)
+  min_sections_long_doc: 3
+  long_doc_chunk_threshold: 200   # seuil en nombre de chunks pour considérer un doc "long"
+  # Nom de la collection ChromaDB pour l'index de sections
+  section_collection: "chroma_sections"
+  # Poids hybride pour la recherche de sections (vector + BM25 sur titres/texte représentatif)
+  section_vector_weight: 0.65
+  section_bm25_weight: 0.35
+  # Nombre max de tokens du texte représentatif d'une section (concat des 1-3 premiers chunks)
+  section_repr_max_tokens: 600
+
+# ── Structural Boost ──────────────────────────────────────────────────────────
+# Boost de score basé sur la structure du document (voisins section/chunk).
+# N'ajoute pas de chunks LLM — uniquement structure de proximité documentaire.
+structural_boost:
+  enabled: true
+  # Types de question qui déclenchent automatiquement le boost
+  triggers:
+    - "synthesis"
+    - "comparison_structured"
+    - "temporal_or_versioned"
+    - "exceptions_limits"
+  # Nombre de sections voisines (par numérotation) ajoutées si une section est sélectionnée
+  neighbor_sections: 1
+  # Nombre de chunks voisins (chunk_index ± N dans la même section) ajoutés
+  neighbor_chunks: 1
+  # Poids du score structurel dans le reranking final
+  # final_score = (1 - weight) * hybrid_score + weight * structural_score
+  weight: 0.1
+
